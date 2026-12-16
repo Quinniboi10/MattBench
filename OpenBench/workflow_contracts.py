@@ -45,6 +45,10 @@ def ports(node, include_outcome=True):
             inputs['setting_' + name.replace('.', '__')] = kinds[0] + '?'
     if include_outcome and node['kind'] not in ('workflow_output', 'task'):
         outputs['outcome'] = 'text'
+    if node['kind'] == 'decision' and node.get('config', {}).get('mode') == 'text':
+        inputs['source'] = 'text'
+        inputs.pop('setting_value', None)
+        outputs.pop('metrics', None)
     if node['kind'] == 'test':
         outputs.update(games='integer', llr='number', elo='number', candidate_revision='branch', baseline_revision='branch')
     if node['kind'] == 'train' and node.get('config', {}).get('stage_inputs'):

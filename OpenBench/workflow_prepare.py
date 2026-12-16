@@ -93,7 +93,11 @@ def prepare(node, definition, user):
         if not isinstance(config.get('branch', 'main'), str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.\-/]{0,199}', config.get('branch', 'main')):
             raise ValidationError('Choose a valid destination branch.')
     elif kind == 'decision':
-        if not isinstance(config.get('field'), str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.]{0,127}', config['field']) or config.get('operator') not in ('gt', 'gte', 'lt', 'lte', 'eq') or type(config.get('value')) not in (int, float) or not math.isfinite(config['value']):
+        mode = config.get('mode', 'metric')
+        if mode == 'text':
+            if config.get('operator') not in ('eq', 'ne') or not isinstance(config.get('value'), str) or len(config['value']) > 256:
+                raise ValidationError('Choose a text comparison and value of at most 256 characters.')
+        elif mode != 'metric' or not isinstance(config.get('field'), str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.]{0,127}', config['field']) or config.get('operator') not in ('gt', 'gte', 'lt', 'lte', 'eq') or type(config.get('value')) not in (int, float) or not math.isfinite(config['value']):
             raise ValidationError('Choose a metric, comparison and finite numeric value.')
     elif kind.startswith('load_'):
         from OpenBench import workflow_assets as assets
