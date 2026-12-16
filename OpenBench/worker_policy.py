@@ -58,37 +58,43 @@ def allocation(info, policy, fallback):
     return {'threads': requested, 'cpu_ids': selected[:requested]}
 
 
-def eligible(subject, *, machine=None, worker=None):
+def ineligibility_reason(subject, *, machine=None, worker=None):
     from OpenBench.models import WorkflowRun
     snapshot = subject.execution if hasattr(subject, 'execution') else subject.snapshot
     reference = snapshot.get('workflow', {})
     policy = snapshot.get('worker_policy', {})
     if not reference:
-        return True
+        return None
     run = WorkflowRun.objects.filter(pk=reference['run']).first()
     if run is None or run.state not in ('RUNNING', 'PAUSED'):
-        return False
+        return 'The workflow run is no longer active.'
     owner_id = machine.user_id if machine else worker.owner_id
-    if run.owner_id != owner_id:
-        return False
+    if not hasattr(subject, 'execution') and run.owner_id != owner_id:
+        return 'This workflow workload requires a worker owned by the workflow owner.'
     info = machine.info if machine else worker.info
-    if not info.get('workflow_protocol'):
-        return False
+    if not info.get('workflow_protocol') and (not hasattr(subject, 'execution') or policy.get('cpu', 'inherit') != 'inherit'):
+        return 'This workflow CPU allocation requires a worker with workflow support.'
     limit = policy.get('max_workers', 0)
     if machine and limit and machine.workload != subject.pk:
         from OpenBench.utils import getRecentMachines
         if getRecentMachines().filter(workload=subject.pk).exclude(pk=machine.pk).count() >= limit:
-            return False
+            return 'This workflow step has reached its maximum number of workers.'
     identifiers = identity(machine, worker)
     if policy.get('require') and policy['require'] not in identifiers:
-        return False
+        return 'This workflow step requires a different worker.'
     preferred = policy.get('prefer')
     if preferred and preferred not in identifiers:
         step = run.steps.filter(key=reference['step']).first()
         if not step or (timezone.now() - (step.started or run.created)).total_seconds() < policy.get('fallback_seconds', 300):
-            return False
+            return 'This workflow step is waiting for its preferred worker.'
     tags = info.get('worker_settings', {}).get('tags', info.get('tags', []))
     if not set(policy.get('tags', [])) <= set(tags):
-        return False
+        return 'This worker does not have all tags required by the workflow step.'
     fallback = info.get('concurrency', info.get('threads', 1))
-    return allocation(info, policy, fallback) is not None
+    if allocation(info, policy, fallback) is None:
+        return 'This worker cannot provide the workflow step’s requested CPU allocation.'
+    return None
+
+
+def eligible(subject, *, machine=None, worker=None):
+    return ineligibility_reason(subject, machine=machine, worker=worker) is None

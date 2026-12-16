@@ -132,8 +132,12 @@ def diagnose_test(request, machine, worker, test):
         workload_execution(test.book_name, [test.dev_engine, test.base_engine], test.execution.get('variant'))
     except ValidationError as error:
         reasons.extend(error.messages)
+    from OpenBench.worker_policy import ineligibility_reason
+    policy_reason = ineligibility_reason(test, machine=machine)
     try:
-        if not valid_hardware_assignment(test, machine):
+        if policy_reason:
+            reasons.append(policy_reason)
+        elif not valid_hardware_assignment(test, machine):
             reasons.append('Not enough assigned CPU threads (%s). Test options: dev [%s], base [%s]. SPSA needs two games at once; unequal thread counts may reduce usable hyperthreads.' % (worker_threads(machine, test), test.dev_options, test.base_options))
     except (KeyError, TypeError, ValueError):
         reasons.append('CPU thread requirements could not be checked because worker or test settings are incomplete.')
