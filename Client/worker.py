@@ -23,7 +23,6 @@ import cpuinfo
 import importlib
 import hashlib
 import json
-import multiprocessing
 import os
 import platform
 import psutil
@@ -62,7 +61,7 @@ from client import try_forever
 
 ## Basic configuration of the Client. These timeouts can be changed at will
 
-CLIENT_VERSION   = 65
+CLIENT_VERSION   = 66
 TIMEOUT_HTTP     = 30 # Timeout in seconds for HTTP requests
 TIMEOUT_ERROR    = 60 # Timeout in seconds when any errors are thrown
 TIMEOUT_WORKLOAD = 60 # Timeout in seconds between workload requests
@@ -585,18 +584,6 @@ class MatchRunner:
         del results['games'][second]
 
     @staticmethod
-    def kill_everything(dev_process, base_process):
-
-        if IS_LINUX:
-            utils.kill_process_by_name('fastchess-ob')
-
-        if IS_WINDOWS:
-            utils.kill_process_by_name('fastchess-ob.exe')
-
-        utils.kill_process_by_name(dev_process)
-        utils.kill_process_by_name(base_process)
-
-    @staticmethod
     def pgn_name(config, timestamp, runner_idx):
 
         test_id   = int(config.workload['test']['id'])
@@ -672,9 +659,19 @@ class ResultsReporter(object):
         self.bulk = self.config.workload['test']['type'] == 'SPSA'
         self.bulk = self.bulk and self.config.workload['reporting_type'] == 'BULK'
 
+        def runner_done(task):
+            if task.cancelled() or task.exception() is not None:
+                self.abort_flag.set()
+            # Wake the reporter only after all game pairs have been queued.
+            if all(task.done() for task in self.tasks):
+                self.results_queue.put(None)
+
+        for task in self.tasks:
+            task.add_done_callback(runner_done)
+
         # Block up-to 5 seconds to get a new result
-        def get_next_result():
-            try: return self.results_queue.get(timeout=5)
+        def get_next_result(timeout=5):
+            try: return self.results_queue.get(timeout=timeout)
             except queue.Empty: return False
 
         # Collect results until all Tasks are done
@@ -683,6 +680,9 @@ class ResultsReporter(object):
             result = get_next_result()
             if result:
                 self.pending.append(result)
+
+            if self.abort_flag.is_set() or all(task.done() for task in self.tasks):
+                continue
 
             # Send results, or a heartbeat, every REPORT_INTERVAL seconds until done
             if self.send_results(report_interval=REPORT_INTERVAL):
@@ -694,7 +694,7 @@ class ResultsReporter(object):
 
         # Exhaust the Results Queue completely since Tasks are done
         while True:
-            result = get_next_result()
+            result = get_next_result(timeout=0)
             if result:
                 self.pending.append(result)
             else:
@@ -1248,28 +1248,20 @@ def _complete_workload(config):
     with ThreadPoolExecutor(max_workers=runner_cnt) as executor:
 
         timestamp  = time.time()
-        results    = multiprocessing.Queue()
         abort_flag = threading.Event()
 
-        tasks = [] # Create each of the match runner workers
-        for x in range(runner_cnt):
-            cmd = build_runner_command(config, dev_name, base_name, scale_factor, timestamp, x)
-            tasks.append(executor.submit(run_and_parse_runner, config, cmd, x, results, abort_flag, timestamp))
+        with utils.abort_on_exit(abort_flag) as results:
+            tasks = []
+            for x in range(runner_cnt):
+                results.check_interrupt()
+                cmd = build_runner_command(config, dev_name, base_name, scale_factor, timestamp, x)
+                tasks.append(executor.submit(run_and_parse_runner, config, cmd, x, results, abort_flag, timestamp))
 
-        # Process the Queue until we exit, finish, or are told to stop by the server
-        try:
             rr = ResultsReporter(config, tasks, results, abort_flag)
             rr.process_until_finished()
-            abort_flag.set()
-            MatchRunner.kill_everything(dev_name, base_name)
-            captured = {index: task.result(timeout=15) for index, task in enumerate(tasks)}
-            rr.send_errors(timestamp, runner_cnt, captured)
 
-        # Kill everything during an Exception, but print it
-        except (Exception, KeyboardInterrupt):
-            abort_flag.set()
-            MatchRunner.kill_everything(dev_name, base_name)
-            raise
+        captured = {index: task.result(timeout=15) for index, task in enumerate(tasks)}
+        rr.send_errors(timestamp, runner_cnt, captured)
 
         pgn_files = [MatchRunner.pgn_name(config, timestamp, x) for x in range(runner_cnt)]
 
@@ -1391,9 +1383,15 @@ def build_runner_command(config, dev_cmd, base_cmd, scale_factor, timestamp, run
 def run_and_parse_runner(config, command, runner_idx, results_queue, abort_flag, timestamp=None):
 
     print('\n[#%d] Launching match runner...\n%s\n' % (runner_idx, command))
+
     if abort_flag.is_set():
         return ''
-    runner = Popen(shlex.split(command), stdout=PIPE, stderr=STDOUT)
+
+    with utils.managed_process(shlex.split(command), abort_flag) as runner:
+        return parse_runner(config, runner, runner_idx, results_queue, abort_flag, timestamp)
+
+def parse_runner(config, runner, runner_idx, results_queue, abort_flag, timestamp):
+
     from collections import deque
     output_tail = deque(maxlen=256)
     failure_traces = deque(maxlen=4)
@@ -1455,8 +1453,6 @@ def run_and_parse_runner(config, command, runner_idx, results_queue, abort_flag,
             results['timelosses' ] = 0
             results['illegals'   ] = 0
 
-    if abort_flag.is_set() and runner.poll() is None:
-        runner.terminate()
     try:
         returncode = runner.wait(timeout=10)
     except subprocess.TimeoutExpired:
