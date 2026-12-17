@@ -337,13 +337,19 @@ def launch(step, node, outputs):
     elif node['kind'] == 'decision':
         import operator
         source = inputs['source']
-        metric = source.get('values', source.get('metrics', source))
-        for part in config['field'].split('.'):
-            metric = metric.get(part) if isinstance(metric, dict) else None
-        if type(metric) not in (int, float) or not math.isfinite(metric):
-            raise ValidationError('The selected metric is unavailable.')
-        result = getattr(operator, {'gt': 'gt', 'gte': 'ge', 'lt': 'lt', 'lte': 'le', 'eq': 'eq'}[config['operator']])(metric, config['value'])
-        publish(step, metrics=source)
+        if config.get('mode', 'metric') == 'text':
+            value = source.get('value')
+            if not isinstance(value, str):
+                raise ValidationError('The selected text input is unavailable.')
+            result = (value == config['value']) if config['operator'] == 'eq' else (value != config['value'])
+        else:
+            metric = source.get('values', source.get('metrics', source))
+            for part in config['field'].split('.'):
+                metric = metric.get(part) if isinstance(metric, dict) else None
+            if type(metric) not in (int, float) or not math.isfinite(metric):
+                raise ValidationError('The selected metric is unavailable.')
+            result = getattr(operator, {'gt': 'gt', 'gte': 'ge', 'lt': 'lt', 'lte': 'le', 'eq': 'eq'}[config['operator']])(metric, config['value'])
+            publish(step, metrics=source)
         finish(step, 'pass' if result else 'fail')
     else:
         from OpenBench import workflow_assets as assets

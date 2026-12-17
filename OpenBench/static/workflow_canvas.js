@@ -25,7 +25,7 @@
         upload: {name: 'Upload dataset', icon: 'cloud-arrow-up', color: '#b7a5d7', detail: 'Hugging Face'},
         train: {name: 'Train network', icon: 'bolt', color: '#d6b57e', detail: 'Run a training schedule'},
         test: {name: 'Engine test', icon: 'chess-knight', color: '#9db4df', detail: 'SPRT or fixed games'},
-        decision: {name: 'Condition', icon: 'code-branch', color: '#d9a1b0', detail: 'Branch on a metric'},
+        decision: {name: 'Condition', icon: 'code-branch', color: '#d9a1b0', detail: 'Branch on a metric or text'},
         approval: {name: 'Approval', icon: 'hand', color: '#adb2be', detail: 'Wait for your decision'},
     };
     const outcomeNames = {completed: 'Done', pass: 'Pass', fail: 'Fail', inconclusive: 'Inconclusive', error: 'Error', cancelled: 'Cancelled'};
@@ -105,6 +105,9 @@
         if (step.kind === 'workflow_input') return direction ? {value: ['choice', 'file_patterns'].includes(step.config.type) ? 'text' : step.config.type || 'text', outcome: 'text'} : {};
         if (step.kind === 'workflow_output') return direction ? {} : {value: step.config.type || 'text'};
         const result = {...data.ports[step.kind][direction]};
+        if (step.kind === 'decision' && step.config.mode === 'text') {
+            if (direction) delete result.metrics; else result.source = 'text';
+        }
         if (step.kind === 'train' && direction === 0 && step.config.stage_inputs) {
             delete result.dataset;
             for (const stage of trainingStages(step)) result[stagePort(stage)] = 'dataset?';
@@ -117,6 +120,7 @@
             result.outcome = 'text';
             if (step.kind === 'test') Object.assign(result, {games: 'integer', llr: 'number', elo: 'number', candidate_revision: 'branch', baseline_revision: 'branch'});
         }
+        if (step.kind === 'decision' && step.config.mode === 'text' && !direction) delete result.setting_value;
         return result;
     }
     function visiblePorts(step, direction) {
@@ -140,7 +144,7 @@
         if (step.kind === 'upload') return step.config.repo || 'Choose a destination';
         if (step.kind === 'train') return 'files' in step.config ? 'Source files · ' + Object.keys(step.config.files || {}).length : step.config.spec ? step.config.spec.layers.join(' → ') + ' · ' + step.config.spec.superbatches + ' SB' : data.schedules.find(row => row.id === step.config.schedule)?.name || 'Configure training';
         if (step.kind === 'test') return step.config.parameters ? [step.config.parameters.test_mode === 'GAMES' ? Number(step.config.parameters.test_max_games).toLocaleString() + ' games' : 'SPRT', step.config.parameters.dev_time_control].filter(Boolean).join(' · ') : ({nodes: `${Number(step.config.nodes || 25000).toLocaleString()} nodes`, stc: 'Short time control', ltc: 'Long time control'})[step.config.control] || 'Configure test';
-        if (step.kind === 'decision') return `${step.config.field || 'loss'} ${({lt: '<', lte: '≤', gt: '>', gte: '≥', eq: '='})[step.config.operator] || '<'} ${step.config.value ?? 0}`;
+        if (step.kind === 'decision') return `${step.config.mode === 'text' ? 'Text' : step.config.field || 'loss'} ${({lt: '<', lte: '≤', gt: '>', gte: '≥', eq: '=', ne: '≠'})[step.config.operator] || '<'} ${step.config.value ?? 0}`;
         if (step.kind === 'load_data') return ({huggingface: step.config.repo || 'Choose data', registry: data.datasets.find(row => row.id === step.config.dataset)?.name, datagen: step.config.workload ? 'Workload #' + step.config.workload : ''})[step.config.provider || 'huggingface'] || 'Choose data';
         if (step.kind === 'load_parameters') return step.config.provider === 'spsa' ? 'Tune #' + (step.config.workload || '…') : 'Parameter values';
         if (step.kind === 'load_network') return data.networks.find(row => row.sha256 === step.config.network)?.name || 'Choose network';
@@ -191,7 +195,7 @@
                 for (const [key, kind] of Object.entries(visiblePorts(step, direction))) {
                     const stageIndex = step.kind === 'train' && direction === 0 ? trainingStages(step).findIndex(stage => stagePort(stage) === key) : -1;
                     const settingsLabel = ({setting_parameters__dev_branch: 'Candidate branch', setting_parameters__base_branch: 'Baseline branch', setting_parameters__dev_options: 'Candidate options', setting_parameters__base_options: 'Baseline options', setting_training__name: 'Network name', setting_training__priority: 'Priority', setting_training__workload_size: 'Workload size', setting_training__wdl: 'WDL', setting_engine: 'Engine', setting_schedule: 'Schedule'})[key];
-                    const slot = make('div', (stageIndex >= 0 ? `Stage ${stageIndex + 1} data` : settingsLabel || assetNames[key] || key.replace('setting_parameters__', '').replaceAll('_', ' ')) + (kind.includes('[]') ? ' +' : ''), 'wf-socket'); slot.style.setProperty('--asset-color', assetColors[baseType(kind)] || '#adb2be');
+                    const slot = make('div', (stageIndex >= 0 ? `Stage ${stageIndex + 1} data` : step.kind === 'decision' && step.config.mode === 'text' && key === 'source' ? 'Text' : settingsLabel || assetNames[key] || key.replace('setting_parameters__', '').replaceAll('_', ' ')) + (kind.includes('[]') ? ' +' : ''), 'wf-socket'); slot.style.setProperty('--asset-color', assetColors[baseType(kind)] || '#adb2be');
                     const port = make('button', undefined, 'wf-port'); port.type = 'button'; port.dataset[direction ? 'output' : 'input'] = key;
                     port.setAttribute('aria-label', `${step.name}: ${direction ? 'output' : 'input'} ${key}`); port.title = baseType(kind) + (kind.endsWith('?') ? ' · optional' : '');
                     port.addEventListener('click', event => { if (direction && event.detail === 0) { armed = {id: step.id, output: key}; canvas.classList.add('is-connecting'); } else if (!direction && armed) connect(armed.id, step.id, armed.output, key); }); slot.append(port); column.append(slot);
@@ -428,9 +432,16 @@
             });
         }
         if (step.kind === 'decision') {
-            field(body, 'Metric', config.field || 'loss', value => { config.field = value; });
-            field(body, 'Condition', config.operator || 'lt', value => { config.operator = value; }, [{id: 'lt', name: 'Less than'}, {id: 'lte', name: 'At most'}, {id: 'gt', name: 'Greater than'}, {id: 'gte', name: 'At least'}, {id: 'eq', name: 'Equal'}]);
-            field(body, 'Value', config.value ?? 0, value => { config.value = value; }, null, 'number');
+            field(body, 'Compare', config.mode || 'metric', value => { config.mode = value; config.operator = value === 'text' ? 'eq' : 'lt'; config.value = value === 'text' ? '' : 0; renderInspector(); }, [{id: 'metric', name: 'Metric'}, {id: 'text', name: 'Text'}]);
+            if (config.mode === 'text') {
+                field(body, 'Condition', config.operator || 'eq', value => { config.operator = value; }, [{id: 'eq', name: 'Equals'}, {id: 'ne', name: 'Does not equal'}]);
+                field(body, 'Text value', config.value ?? '', value => { config.value = value; });
+                body.append(make('p', 'Text comparisons are case-sensitive. Connect a text or choice input to this node.', 'wf-inline-note'));
+            } else {
+                field(body, 'Metric', config.field || 'loss', value => { config.field = value; });
+                field(body, 'Condition', config.operator || 'lt', value => { config.operator = value; }, [{id: 'lt', name: 'Less than'}, {id: 'lte', name: 'At most'}, {id: 'gt', name: 'Greater than'}, {id: 'gte', name: 'At least'}, {id: 'eq', name: 'Equal'}]);
+                field(body, 'Value', config.value ?? 0, value => { config.value = value; }, null, 'number');
+            }
         }
         if (step.kind === 'task') {
             jsonField(body, 'Commands', config.commands || [], value => { config.commands = value; });
