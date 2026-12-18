@@ -22,11 +22,17 @@ import argparse
 import hashlib
 import os
 import platform
+import queue
 import requests
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
+import time
 import zipfile
+
+from contextlib import ExitStack, contextmanager, suppress
 
 ## Local imports must only use "import x", never "from x import ..."
 
@@ -86,15 +92,107 @@ class OpenBenchMatchRunnerBuildFailedException(Exception):
         super().__init__(self.message)
 
 
-def kill_process_by_name(process_name):
+if IS_WINDOWS:
+    import ctypes
+    import psutil
+    from ctypes.wintypes import HANDLE
 
-    process_name = os.path.basename(process_name)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateJobObjectW.restype = HANDLE
+    CREATE_SUSPENDED = 0x00000004
 
+
+class ResultQueue(queue.Queue):
+
+    interrupted = False
+
+    def interrupt(self, signum, frame):
+        # Raising inside Thread.start() can leave the executor's locks inconsistent.
+        self.interrupted = True
+
+    def check_interrupt(self):
+        if self.interrupted:
+            raise KeyboardInterrupt
+
+    def get(self, block=True, timeout=None):
+        if not block or timeout is None:
+            return super().get(block, timeout)
+
+        deadline = time.monotonic() + timeout
+        while True:
+            self.check_interrupt()
+            try:
+                return super().get(timeout=min(0.25, timeout))
+            except queue.Empty:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    self.check_interrupt()
+                    raise
+
+@contextmanager
+def abort_on_exit(abort):
+
+    results = ResultQueue()
+    signals = [signal.SIGINT, signal.SIGTERM]
     if IS_LINUX:
-        subprocess.run(['pkill', '-KILL', '-f', process_name])
+        signals.append(signal.SIGHUP)
 
-    if IS_WINDOWS:
-        subprocess.run(['taskkill', '/f', '/im', process_name])
+    with ExitStack() as cleanup:
+        if threading.current_thread() is threading.main_thread():
+            for sig in signals:
+                handler = signal.getsignal(sig)
+                if handler in (signal.SIG_DFL, signal.default_int_handler):
+                    cleanup.callback(signal.signal, sig, handler)
+                    signal.signal(sig, results.interrupt)
+
+        # Unblock readers before the executor waits for them.
+        cleanup.callback(abort.set)
+        yield results
+    results.check_interrupt()
+
+@contextmanager
+def managed_process(command, abort):
+
+    flags = CREATE_SUSPENDED if IS_WINDOWS else 0
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          start_new_session=IS_LINUX, creationflags=flags) as process:
+
+        # Assign the suspended child to a job before it can spawn engines.
+        if IS_WINDOWS:
+            job = HANDLE(kernel.CreateJobObjectW(None, None))
+            try:
+                if not job or not kernel.AssignProcessToJobObject(job, HANDLE(process._handle)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                psutil.Process(process.pid).resume()
+            except BaseException:
+                process.kill()
+                kernel.CloseHandle(job)
+                raise
+
+        def watch():
+            # A silent runner or an engine holding stdout open can block the reader.
+            while process.poll() is None and not abort.wait(0.1):
+                pass
+
+            if IS_WINDOWS:
+                kernel.TerminateJobObject(job, 1)
+            else:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+
+        watcher = threading.Thread(target=watch)
+        try:
+            watcher.start()
+            yield process
+        finally:
+            if process.poll() is None:
+                abort.set()
+            if watcher.ident is None:
+                watch()
+            else:
+                watcher.join()
+            if IS_WINDOWS:
+                kernel.CloseHandle(job)
 
 def url_join(*args, trailing_slash=True):
 

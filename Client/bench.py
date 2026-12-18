@@ -28,12 +28,12 @@
 # run_benchmark() may raise utils.OpenBenchBadBenchException.
 # An associated error message, including the binary name, is included
 
-import multiprocessing
 import os
 import queue
 import re
-import subprocess
-import sys
+import threading
+
+from concurrent.futures import ThreadPoolExecutor
 
 ## Local imports must only use "import x", never "from x import ..."
 
@@ -66,42 +66,31 @@ def parse_stream_output(stream):
     bench = int(re.search(r'\d+', bench).group()) if bench else None
     return (bench, nps)
 
-def single_core_bench(binary, outqueue):
+def single_core_bench(binary, outqueue, abort_flag):
 
     cmd = ['./%s' % (binary), 'bench']
 
     try: # Launch the bench and wait for results
-        stdout, stderr = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-        ).communicate()
-        outqueue.put(parse_stream_output(stdout))
+        with utils.managed_process(cmd, abort_flag) as process:
+            stdout, _ = process.communicate()
+            outqueue.put(parse_stream_output(stdout))
 
-    except: # Signal an error with (None, None)
+    except Exception: # Signal an error with (None, None)
         outqueue.put((None, None))
 
 def multi_core_bench(binary, threads):
 
-    outqueue = multiprocessing.Queue()
+    abort_flag = threading.Event()
 
-    processes = [
-        multiprocessing.Process(
-            target=single_core_bench, args=(binary, outqueue))
-        for ii in range(threads)
-    ]
+    with ThreadPoolExecutor(max_workers=threads) as executor, utils.abort_on_exit(abort_flag) as outqueue:
+        for ii in range(threads):
+            outqueue.check_interrupt()
+            executor.submit(single_core_bench, binary, outqueue, abort_flag)
 
-    for process in processes:
-        process.start()
-
-    try: # Every process deposits exactly one result into the Queue
-        return [outqueue.get(timeout=MAX_BENCH_TIME_SECONDS) for ii in range(threads)]
-
-    except queue.Empty: # Force kill the engine, thus causing the processes to finish
-        utils.kill_process_by_name(binary)
-        raise utils.OpenBenchBadBenchException('[%s] Bench Exceeded Max Duration' % (binary))
-
-    finally: # Join everything to avoid zombie processes
-        for process in processes:
-            process.join()
+        try:
+            return [outqueue.get(timeout=MAX_BENCH_TIME_SECONDS) for ii in range(threads)]
+        except queue.Empty:
+            raise utils.OpenBenchBadBenchException('[%s] Bench Exceeded Max Duration' % (binary))
 
 def run_benchmark(binary, threads, sets, expected=None):
 
