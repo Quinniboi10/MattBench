@@ -146,13 +146,8 @@ class Configuration:
 
     def init_client(self):
 
-        # Use Client.py's path as the base pathway
-        os.chdir(os.path.dirname(os.path.abspath(__file__)))
-
-        # Ensure the folder structure for ease of coding
         for folder in ['PGNs', 'Engines', 'Networks', 'Books']:
-            if not os.path.isdir(folder):
-                os.mkdir(folder)
+            os.makedirs(folder, exist_ok=True)
 
         # Check until we stop finding valid N-man tables
         if self.syzygy_path:
