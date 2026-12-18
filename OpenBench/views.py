@@ -657,8 +657,7 @@ def verify_worker(function):
             expected_ver = OPENBENCH_CONFIG['client_version']
             return JsonResponse({ 'error' : 'Bad Client Version: Expected %d' % (expected_ver)})
 
-        # Prompt the worker to soft-restart if its config is out of date
-        if function.__name__ == 'client_get_workload' and machine.info.get('OPENBENCH_CONFIG_CHECKSUM') != eligibility_fingerprint():
+        if function.__name__ == 'client_get_workload' and machine.info.get('worker_requirements_checksum') not in (None, eligibility_fingerprint()):
             return JsonResponse({ 'error' : 'Server Configuration Changed: Reinitialise Worker' })
 
         # Use the secret token as our soft verification
@@ -747,7 +746,7 @@ def client_worker_info(request):
     machine.secret = secrets.token_hex(32)
 
     # Note the Config checksum at the time of init, in case it changes
-    machine.info['OPENBENCH_CONFIG_CHECKSUM'] = eligibility_fingerprint()
+    machine.info['worker_requirements_checksum'] = eligibility_fingerprint()
 
     # Tag engines that the Machine can build and/or run with binaries
     machine.info['supported'] = []
@@ -799,7 +798,11 @@ def client_get_workload(request, machine):
     from OpenBench.training_models import TRAINING_ACTIVE
     machine = Machine.objects.select_for_update().get(pk=machine.pk)
     machine.updated = timezone.now()
-    machine.save(update_fields=['updated'])
+    if 'worker_requirements_checksum' not in machine.info:
+        machine.info['worker_requirements_checksum'] = eligibility_fingerprint()
+        machine.save(update_fields=['updated', 'info'])
+    else:
+        machine.save(update_fields=['updated'])
     settings = {'settings': machine.info.get('worker_settings', {})}
     if TrainingRun.objects.filter(worker__machine=machine, state__in=TRAINING_ACTIVE).exists():
         return JsonResponse(settings)

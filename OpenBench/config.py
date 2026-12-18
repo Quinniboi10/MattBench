@@ -114,7 +114,7 @@ def fingerprint(value):
 
 
 def eligibility_fingerprint():
-    return fingerprint({name: {key: data[key] for key in ('build', 'private', 'source', 'variants')}
+    return fingerprint({name: {'private': data['private'], 'build': {key: data['build'][key] for key in ('cpuflags', 'compilers', 'systems')}}
                         for name, data in OPENBENCH_CONFIG['engines'].items()})
 
 
